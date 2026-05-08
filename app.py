@@ -12,6 +12,16 @@ from hybrid_recommender.preprocessing import load_and_preprocess
 from hybrid_recommender.collaborative import CollaborativeFilteringRecommender
 from hybrid_recommender.content_based import ContentBasedRecommender
 from hybrid_recommender.hybrid import HybridRecommender
+try:
+    from database import (
+        init_user_db, load_all_profiles, create_user,
+        verify_user_password, save_user_profile,
+    )
+except ImportError:
+    from hybrid_recommender.database import (
+        init_user_db, load_all_profiles, create_user,
+        verify_user_password, save_user_profile,
+    )
 
 # ══════════════════════════════════════════════════════════════════════════════
 st.set_page_config(page_title="Cinematek", page_icon="🎬", layout="wide",
@@ -261,11 +271,10 @@ def make_profile(name, username, password, genres=None, known_movies=None, moods
     taken = {v.get("movielens_uid") for v in st.session_state.get("users", {}).values()}
     top_users = (ratings.groupby("userId").size()
                  .sort_values(ascending=False).index.tolist())
-    assigned_uid = next((u for u in top_users if u not in taken), top_users[0])
+    assigned_uid = int(next((u for u in top_users if u not in taken), top_users[0]))
     return {
         "name": name.strip() or username,
         "username": username.strip().lower(),
-        "password": password,
         "movielens_uid": assigned_uid,
         "favorite_genres": genres or ["Drama","Thriller"],
         "favorite_moods": moods or [],
@@ -322,6 +331,11 @@ def init_state():
 
 init_state()
 
+# Load persistent accounts from SQLite on every app start/rerun.
+# This replaces the old in-memory-only user store.
+init_user_db()
+st.session_state.users = load_all_profiles()
+
 PROFILE_KEYS = ["active_view","user_ratings","watch_events","watchlist",
     "not_interested","current_session","cf_weight","bandit_mode",
     "cold_genres","cold_movies","last_retrain","cache_hits",
@@ -338,10 +352,23 @@ def load_profile(username):
 
 def save_profile():
     username = st.session_state.current_user
-    if not username: return
-    profile = st.session_state.users[username]
+    if not username:
+        return
+    profile = st.session_state.users.get(username)
+    if not profile:
+        return
     for key in PROFILE_KEYS:
         profile[key] = st.session_state[key]
+    st.session_state.users[username] = profile
+    save_user_profile(profile)
+
+def logout_current_user():
+    """Safely save the active profile, then return to the auth screen."""
+    save_profile()
+    st.session_state.current_user = None
+    st.session_state.profile_loaded_for = None
+    st.session_state.surprise_uid = None
+    st.session_state.toast = ""
 
 def current_profile():
     return st.session_state.users.get(st.session_state.current_user, {})
@@ -398,11 +425,15 @@ def render_auth_screen():
             elif clean in st.session_state.users:
                 st.error("Username taken. Sign in →")
             else:
-                st.session_state.users[clean] = make_profile(name, clean, password, genres, known_movies, moods)
-                st.session_state.current_user = clean
-                load_profile(clean)
-                st.session_state.toast = f"Welcome, {st.session_state.users[clean]['name']}!"
-                st.rerun()
+                profile = make_profile(name, clean, password, genres, known_movies, moods)
+                if not create_user(profile, password):
+                    st.error("Username taken. Sign in →")
+                else:
+                    st.session_state.users[clean] = profile
+                    st.session_state.current_user = clean
+                    load_profile(clean)
+                    st.session_state.toast = f"Welcome, {st.session_state.users[clean]['name']}!"
+                    st.rerun()
         st.markdown("</div>", unsafe_allow_html=True)
 
     with right:
@@ -410,22 +441,37 @@ def render_auth_screen():
         if not st.session_state.users:
             st.markdown('<div class="empty" style="font-size:.8rem">No accounts yet.<br>Create one first.</div>', unsafe_allow_html=True)
         else:
-            usernames  = list(st.session_state.users.keys())
-            selected_u = st.selectbox("Account", usernames,
-                             format_func=lambda x: st.session_state.users[x]["name"],
-                             label_visibility="collapsed", key="login_select")
+            st.markdown('<div class="field-label">Username</div>', unsafe_allow_html=True)
+            login_username = st.text_input(
+                "login_username_hidden",
+                key="login_username",
+                placeholder="Enter your username",
+                label_visibility="collapsed",
+            )
 
             st.markdown('<div class="field-label">Password</div>', unsafe_allow_html=True)
-            login_pw = st.text_input("login_pw_hidden", type="password", key="login_password",
-                                     placeholder="Enter your password", label_visibility="collapsed")
+            login_pw = st.text_input(
+                "login_pw_hidden",
+                type="password",
+                key="login_password",
+                placeholder="Enter your password",
+                label_visibility="collapsed",
+            )
 
             if st.button("Enter my account →", type="primary", use_container_width=True, key="btn_login"):
-                if login_pw != st.session_state.users[selected_u].get("password"):
-                    st.error("Wrong password.")
+                clean_login = login_username.strip().lower() if login_username else ""
+
+                # Refresh accounts from SQLite first, so login uses the latest saved users.
+                st.session_state.users = load_all_profiles()
+
+                if not clean_login:
+                    st.error("Write your username first.")
+                elif clean_login not in st.session_state.users or not verify_user_password(clean_login, login_pw):
+                    st.error("Wrong username or password.")
                 else:
-                    st.session_state.current_user = selected_u
-                    load_profile(selected_u)
-                    st.session_state.toast = f"Welcome back, {st.session_state.users[selected_u]['name']}!"
+                    st.session_state.current_user = clean_login
+                    load_profile(clean_login)
+                    st.session_state.toast = f"Welcome back, {st.session_state.users[clean_login]['name']}!"
                     st.rerun()
         st.markdown("</div>", unsafe_allow_html=True)
 
@@ -483,6 +529,12 @@ st.markdown(f"""
   </div>
 </div>
 """, unsafe_allow_html=True)
+
+logout_spacer, logout_col = st.columns([8, 1])
+with logout_col:
+    if st.button("🚪 Log out", key="logout_topbar", use_container_width=True):
+        logout_current_user()
+        st.rerun()
 
 if st.session_state.notifications:
     with st.expander(f"🔔 Notifications ({len(st.session_state.notifications)})"):
@@ -1522,9 +1574,7 @@ with tab8:
             st.markdown('<div class="empty">No user data to export yet.</div>', unsafe_allow_html=True)
 
         if st.button("🚪 Log out", key="logout_backend"):
-            save_profile()
-            st.session_state.current_user = None
-            st.session_state.profile_loaded_for = None
+            logout_current_user()
             st.rerun()
 
 # ══════════════════════════════════════════════════════════════════════════════
